@@ -13,7 +13,7 @@ from config import CONFIG_FILE, Config, ConfigError
 from src.display import Display, DisplaySettings
 from src.logging_config import get_logger
 from src.septa import Departure, DepartureBoard
-from src.trainview import StationMap, TrainMap
+from src.trainview import StationMap, TrainMap, fetch_running
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / 'templates'
@@ -63,6 +63,7 @@ async def lifespan(app: FastAPI):
         DISPLAY_FILE,
     )
     settings, _ = app.state.display.current()
+    stations = StationMap.load(MAP_FILE) if MAP_FILE.exists() else None
     with httpx2.Client() as client:
         app.state.board = DepartureBoard(
             client,
@@ -70,16 +71,15 @@ async def lifespan(app: FastAPI):
             rows=config.rows,
             direction=settings.direction,
             ttl_seconds=config.refresh_seconds,
+            running=lambda station: fetch_running(client, station, stations),
         )
         logger.info(
             'Showing the %s; departures for %s', settings.view, settings.station
         )
         app.state.trains = None
-        if MAP_FILE.exists():
+        if stations:
             app.state.trains = TrainMap(
-                client,
-                StationMap.load(MAP_FILE),
-                ttl_seconds=config.refresh_seconds,
+                client, stations, ttl_seconds=config.refresh_seconds
             )
         else:
             logger.warning(

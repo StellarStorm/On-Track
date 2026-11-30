@@ -1,8 +1,14 @@
 import httpx2
 import pytest
 
-from src.septa import SourceError
-from src.trainview import StationMap, TrainMap, parse_trains, station_key
+from src.septa import RunningTrain, SourceError
+from src.trainview import (
+    StationMap,
+    TrainMap,
+    parse_running,
+    parse_trains,
+    station_key,
+)
 
 # A tiny map in the shape scripts/build_map.py writes: two lines that share
 # 30th Street, and two stations both called North Philadelphia.
@@ -88,6 +94,7 @@ class FakeClient:
         ('Washington Lane', 'Washington Ln'),
         ('49th Street', '49th St'),
         ('Chester TC', 'Chester Transit Center'),
+        ('Claymont', 'Claymont Transit Center'),
     ],
 )
 def test_station_key_matches_spellings(trainview, gtfs):
@@ -158,3 +165,74 @@ def test_train_map_keeps_last_good_data_when_septa_fails(stations):
     assert trains == good
     assert updated is not None
     assert stale
+
+
+def test_parse_running():
+    payload = [
+        raw_train(trainno='1', currentstop='Gray 30th Street', late=4),
+        raw_train(trainno='2', currentstop='Suburban Station', late=999),
+        raw_train(
+            trainno='3',
+            currentstop='Suburban Station',
+            nextstop='Gray 30th Street',
+        ),
+    ]
+    assert parse_running(payload, 'Gray 30th St Station') == {
+        '1': RunningTrain(minutes_late=4, reached_station=True),
+        # Without the map, nothing says which side of 30th St it is on.
+        '2': RunningTrain(minutes_late=None, reached_station=None),
+        '3': RunningTrain(minutes_late=0, reached_station=False),
+    }
+
+
+@pytest.mark.parametrize('bad', [{}, [1]])
+def test_parse_running_rejects_unexpected_shapes(bad):
+    with pytest.raises(SourceError):
+        parse_running(bad, 'Jefferson Station')
+
+
+@pytest.mark.parametrize(
+    ('line', 'current', 'following', 'passed'),
+    [
+        # Trenton runs 30th St, North Philadelphia Amtrak, Bridesburg.
+        ('Trenton', 'North Philadelphia Amtrak', 'Bridesburg', True),
+        ('Trenton', 'Bridesburg', 'North Philadelphia Amtrak', False),
+        # A through train reported on another line: Trenton's order is used.
+        ('Chestnut Hill West', 'North Philadelphia Amtrak', 'Bridesburg', True),
+        # No direction, or a stop not on the map: can't tell.
+        ('Trenton', 'Bridesburg', None, None),
+        ('Trenton', 'Nowhere', 'Bridesburg', None),
+    ],
+)
+def test_has_passed(stations, line, current, following, passed):
+    assert (
+        stations.has_passed(line, current, following, 'Gray 30th St Station')
+        is passed
+    )
+
+
+def test_has_passed_needs_a_line_with_the_station(stations):
+    # Fern Rock and 30th St share a line; Bridesburg isn't on it.
+    assert None is stations.has_passed(
+        'Lansdale/Doylestown', 'Gray 30th Street', 'Fern Rock T C', 'Bridesburg'
+    )
+
+
+def test_parse_running_with_map_sees_trains_past_the_station(stations):
+    payload = [
+        raw_train(
+            trainno='1',
+            currentstop='Bridesburg',
+            nextstop='North Philadelphia Amtrak',
+        ),
+        raw_train(
+            trainno='2',
+            currentstop='North Philadelphia Amtrak',
+            nextstop='Bridesburg',
+        ),
+    ]
+    running = parse_running(payload, 'Gray 30th St Station', stations)
+    assert running['1'].reached_station is False
+    assert running['2'].reached_station is True
+    without_map = parse_running(payload, 'Gray 30th St Station')
+    assert without_map['2'].reached_station is None

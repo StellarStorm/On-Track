@@ -10,11 +10,14 @@ example::
     ]}
 """
 
+import math
 import threading
 import time
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from operator import attrgetter
+from zoneinfo import ZoneInfo
 
 import httpx2
 
@@ -26,6 +29,14 @@ DIRECTIONS = {'northbound': 'Northbound', 'southbound': 'Southbound'}
 SERVICE_CODES = {'LOCAL': 'LOC', 'EXPRESS': 'EXP', 'LIMITED': 'LTD'}
 # SEPTA reports 999 minutes late when it has no position for the train yet.
 UNKNOWN_DELAY = 999
+# SEPTA's times are local to Philadelphia, without a time zone.
+SEPTA_TIME_ZONE = ZoneInfo('America/New_York')
+# SEPTA stops listing a train once its scheduled time passes, even when it
+# is late and still on its way. A train that leaves the list this close to
+# (or after) its scheduled departure is kept while it is late...
+DROP_WINDOW = timedelta(minutes=2)
+# ...but never longer than this after its scheduled departure.
+HOLD_LIMIT = timedelta(hours=1)
 
 logger = get_logger(__name__)
 
@@ -48,6 +59,26 @@ class Departure:
     track_changed: bool
 
 
+@dataclass
+class RunningTrain:
+    """What TrainView says about a train on its way to the board's station."""
+
+    minutes_late: int | None
+    # True when the train is at the station or past it, False when it is
+    # still on its way, and None when TrainView can't tell.
+    reached_station: bool | None
+
+
+def septa_now() -> datetime:
+    """The time in Philadelphia, comparable with SEPTA's times."""
+    return datetime.now(SEPTA_TIME_ZONE).replace(tzinfo=None)
+
+
+def late_status(minutes: int) -> str:
+    """The display text for a delay, such as ``'7 LATE'``."""
+    return 'ON TIME' if minutes == 0 else f'{minutes} LATE'
+
+
 def parse_status(text: str | None) -> tuple[int | None, str]:
     """Split SEPTA's status into minutes late and the text to display.
 
@@ -67,7 +98,7 @@ def parse_status(text: str | None) -> tuple[int | None, str]:
         minutes = int(number)
         if minutes >= UNKNOWN_DELAY:
             return None, ''
-        return minutes, 'ON TIME' if minutes == 0 else f'{minutes} LATE'
+        return minutes, late_status(minutes)
     return None, text.upper()
 
 
@@ -176,6 +207,14 @@ class DepartureBoard:
     Every display polls the server, but only one request per TTL goes to
     SEPTA. When SEPTA fails, the last good departures are kept and the
     snapshot is marked stale.
+
+    SEPTA stops listing a train once its scheduled time passes, even when
+    it is late and still on its way. The board keeps such a train until it
+    is due: its scheduled departure plus its delay. While it does, it asks
+    ``running`` (TrainView) for the train's latest delay, and drops the
+    train as soon as it reaches the station or is seen past it. While
+    TrainView has the train still on its way, it stays past its estimated
+    time, which is only as good as SEPTA's delay, shown as late as it now is.
     """
 
     def __init__(
@@ -185,13 +224,26 @@ class DepartureBoard:
         rows: int,
         direction: str = 'both',
         ttl_seconds: int = 30,
+        running: Callable[[str], dict[str, RunningTrain]] | None = None,
+        clock: Callable[[], datetime] = septa_now,
     ):
+        """
+        Args:
+            running: Given the station, returns the trains running, by
+                train number. Called only while a late train is being kept.
+                It may raise SourceError.
+            clock: The current time in Philadelphia.
+        """
         self._client = client
         self._station = station
         self._rows = rows
         self._direction = direction
         self._ttl = ttl_seconds
+        self._running = running
+        self._clock = clock
         self._departures: list[Departure] = []
+        # Late trains SEPTA no longer lists that the board is keeping.
+        self._kept: set[str] = set()
         self._updated: datetime | None = None
         self._last_attempt: float | None = None
         self._failed = False
@@ -209,6 +261,7 @@ class DepartureBoard:
             self._station = station
             self._direction = direction
             self._departures = []
+            self._kept = set()
             self._updated = None
             self._last_attempt = None
             self._failed = False
@@ -233,7 +286,7 @@ class DepartureBoard:
 
     def _refresh(self) -> None:
         try:
-            self._departures = fetch_departures(
+            listed = fetch_departures(
                 self._client, self._station, self._rows, self._direction
             )
         except SourceError as error:
@@ -245,3 +298,73 @@ class DepartureBoard:
             logger.info('SEPTA data is back')
         self._failed = False
         self._updated = datetime.now()
+        kept = self._still_due(listed)
+        self._kept = {departure.train_id for departure in kept}
+        self._departures = sorted(listed + kept, key=attrgetter('departs'))
+
+    def _still_due(self, listed: list[Departure]) -> list[Departure]:
+        """Late trains SEPTA has stopped listing that haven't come yet."""
+        now = self._clock()
+        listed_ids = {departure.train_id for departure in listed}
+        candidates = [
+            departure
+            for departure in self._departures
+            if departure.train_id
+            and departure.train_id not in listed_ids
+            # SEPTA dropped it around its scheduled time, rather than
+            # cancelling it or listing it again in the future.
+            and now >= departure.departs - DROP_WINDOW
+            and now < departure.departs + HOLD_LIMIT
+            and departure.minutes_late is not None
+        ]
+        if not candidates:
+            return []
+        running = self._fetch_running()
+        kept = []
+        for departure in candidates:
+            train = running.get(departure.train_id)
+            if train and train.reached_station:
+                continue
+            if train and train.minutes_late is not None:
+                departure = replace(
+                    departure,
+                    minutes_late=train.minutes_late,
+                    status=late_status(train.minutes_late),
+                )
+            if train and train.reached_station is False:
+                # Still on its way, whatever SEPTA's delay says.
+                overdue = math.ceil(
+                    (now - departure.departs) / timedelta(minutes=1)
+                )
+                if overdue > departure.minutes_late:
+                    departure = replace(
+                        departure,
+                        minutes_late=overdue,
+                        status=late_status(overdue),
+                    )
+            else:
+                # Without word from TrainView on where the train is, the
+                # last delay given stands.
+                due = departure.departs + timedelta(
+                    minutes=departure.minutes_late
+                )
+                if now >= due:
+                    continue
+            if departure.train_id not in self._kept:
+                logger.info(
+                    'Keeping train %s, %s min late, which SEPTA no longer '
+                    'lists',
+                    departure.train_id,
+                    departure.minutes_late,
+                )
+            kept.append(departure)
+        return kept
+
+    def _fetch_running(self) -> dict[str, RunningTrain]:
+        if self._running is None:
+            return {}
+        try:
+            return self._running(self._station)
+        except SourceError as error:
+            logger.debug('No TrainView data for late trains: %s', error)
+            return {}

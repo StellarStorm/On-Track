@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from operator import attrgetter
 from pathlib import Path
 
@@ -8,6 +8,7 @@ import pytest
 
 from src.septa import (
     DepartureBoard,
+    RunningTrain,
     SourceError,
     parse_arrivals,
     parse_status,
@@ -144,3 +145,146 @@ def test_parse_arrivals_allows_a_direction_with_no_trains(payload):
     assert departures
     assert {d.direction for d in departures} == {'N'}
     assert parse_arrivals({key: [[], []]}) == []
+
+
+def arrivals(*trains: dict) -> dict:
+    """An Arrivals response listing these northbound trains."""
+    return {'Jefferson Station Departures': [{'Northbound': list(trains)}]}
+
+
+def raw_departure(train_id: str, depart: str, status: str) -> dict:
+    return {
+        'train_id': train_id,
+        'direction': 'N',
+        'status': status,
+        'sched_time': f'2026-11-29 {depart}:00.000',
+        'depart_time': f'2026-11-29 {depart}:00.000',
+    }
+
+
+class Clock:
+    def __init__(self, time: str):
+        self.set(time)
+
+    def set(self, time: str) -> None:
+        self.now = datetime.strptime(f'2026-11-29 {time}', '%Y-%m-%d %H:%M')
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class Running:
+    """Stands in for TrainView; fails when ``trains`` is None."""
+
+    def __init__(self, trains: dict[str, RunningTrain] | None = None):
+        self.trains = {} if trains is None else trains
+        self.calls = 0
+
+    def __call__(self, station: str) -> dict[str, RunningTrain]:
+        self.calls += 1
+        if self.trains is None:
+            raise SourceError('no network')
+        return self.trains
+
+
+def late_board(running: Running | None = None, status: str = '5 min'):
+    """A board that saw train 101, due at 11:57, then SEPTA dropped it."""
+    clock = Clock('11:50')
+    client = FakeClient(
+        arrivals(
+            raw_departure('101', '11:57', status),
+            raw_departure('102', '12:30', 'On Time'),
+        )
+    )
+    board = DepartureBoard(
+        client,
+        'Jefferson Station',
+        rows=4,
+        ttl_seconds=0,
+        running=running,
+        clock=clock,
+    )
+    board.snapshot()
+    client.payload = arrivals(raw_departure('102', '12:30', 'On Time'))
+    return board, clock
+
+
+def shown(board) -> list[tuple[str, str]]:
+    departures, _, _ = board.snapshot()
+    return [(d.train_id, d.status) for d in departures]
+
+
+def test_board_keeps_late_train_septa_dropped_until_due():
+    board, clock = late_board()
+    clock.set('11:58')
+    assert shown(board) == [('101', '5 LATE'), ('102', 'ON TIME')]
+    clock.set('12:01')
+    assert shown(board) == [('101', '5 LATE'), ('102', 'ON TIME')]
+    clock.set('12:02')
+    assert shown(board) == [('102', 'ON TIME')]
+    # Once gone, it stays gone.
+    clock.set('11:58')
+    assert shown(board) == [('102', 'ON TIME')]
+
+
+def test_board_updates_kept_train_delay_from_trainview():
+    running = Running({'101': RunningTrain(9, reached_station=None)})
+    board, clock = late_board(running)
+    clock.set('12:03')
+    assert shown(board) == [('101', '9 LATE'), ('102', 'ON TIME')]
+    running.trains['101'] = RunningTrain(4, reached_station=None)
+    assert shown(board) == [('102', 'ON TIME')]
+
+
+def test_board_keeps_train_on_its_way_past_its_estimate():
+    # SEPTA says 1 minute late, but TrainView still has it coming.
+    running = Running({'101': RunningTrain(1, reached_station=False)})
+    board, clock = late_board(running, status='1 min')
+    clock.set('11:58')
+    assert shown(board)[0] == ('101', '1 LATE')
+    clock.now += timedelta(minutes=2, seconds=30)
+    assert shown(board)[0] == ('101', '4 LATE')
+    running.trains['101'] = RunningTrain(1, reached_station=True)
+    assert shown(board) == [('102', 'ON TIME')]
+
+
+def test_board_drops_kept_train_that_reached_the_station():
+    running = Running({'101': RunningTrain(5, reached_station=False)})
+    board, clock = late_board(running)
+    clock.set('11:58')
+    assert shown(board)[0] == ('101', '5 LATE')
+    running.trains['101'] = RunningTrain(5, reached_station=True)
+    assert shown(board) == [('102', 'ON TIME')]
+
+
+def test_board_uses_last_delay_when_trainview_fails():
+    running = Running(None)
+    board, clock = late_board(running)
+    clock.set('12:01')
+    assert shown(board)[0] == ('101', '5 LATE')
+    assert running.calls == 1
+
+
+def test_board_keeps_late_train_no_longer_than_the_limit():
+    running = Running({'101': RunningTrain(120, reached_station=False)})
+    board, clock = late_board(running, status='120 min')
+    clock.set('12:56')
+    assert shown(board)[0] == ('101', '120 LATE')
+    clock.set('12:57')
+    assert shown(board) == [('102', 'ON TIME')]
+
+
+@pytest.mark.parametrize('status', ['On Time', 'Suspended'])
+def test_board_lets_on_time_and_cancelled_trains_go(status):
+    running = Running()
+    board, clock = late_board(running, status=status)
+    clock.set('11:58')
+    assert shown(board) == [('102', 'ON TIME')]
+
+
+def test_board_trusts_septa_dropping_a_train_well_before_its_time():
+    running = Running()
+    board, clock = late_board(running)
+    clock.set('11:52')
+    assert shown(board) == [('102', 'ON TIME')]
+    assert running.calls == 0

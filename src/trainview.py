@@ -26,7 +26,7 @@ from pathlib import Path
 import httpx2
 
 from src.logging_config import get_logger
-from src.septa import SourceError
+from src.septa import UNKNOWN_DELAY, RunningTrain, SourceError
 
 TRAINVIEW_URL = 'https://www3.septa.org/api/TrainView/index.php'
 
@@ -39,10 +39,13 @@ WORD_FORMS = {
     'lane': 'ln',
     'junction': 'jct',
     'station': '',
+    # TrainView may leave "Transit Center" off (``Claymont`` for
+    # ``Claymont Transit Center``), so it is dropped in every spelling.
+    'tc': '',
 }
 PHRASE_FORMS = {
-    'transit center': 'tc',
-    't c': 'tc',
+    'transit center': '',
+    't c': '',
 }
 
 logger = get_logger(__name__)
@@ -52,7 +55,7 @@ def station_key(name: str) -> str:
     """A station name reduced so different spellings compare equal.
 
     ``'Fern Rock T C'`` and ``'Fern Rock Transit Center'`` both become
-    ``'fern rock tc'``; ``'Gray 30th Street'`` and
+    ``'fern rock'``; ``'Gray 30th Street'`` and
     ``'Gray 30th St Station'`` both become ``'gray 30th st'``.
     """
     text = re.sub(r'[^a-z0-9&]+', ' ', name.lower()).replace('&', ' and ')
@@ -60,7 +63,7 @@ def station_key(name: str) -> str:
     text = ' '.join(word for word in words if word)
     for phrase, form in PHRASE_FORMS.items():
         text = re.sub(rf'\b{phrase}\b', form, text)
-    return text
+    return ' '.join(text.split())
 
 
 @dataclass
@@ -83,10 +86,11 @@ class StationMap:
             self._by_key.setdefault(station_key(station['name']), []).append(
                 stop
             )
-        # Each line's stops, by the line name TrainView uses.
-        self._lines = {
-            line['name']: set(line['stops']) for line in data['lines'].values()
+        # Each line's stops in route order, by the line name TrainView uses.
+        self._routes: dict[str, list[str]] = {
+            line['name']: line['stops'] for line in data['lines'].values()
         }
+        self._lines = {name: set(stops) for name, stops in self._routes.items()}
 
     @classmethod
     def load(cls, path: Path) -> 'StationMap':
@@ -123,6 +127,50 @@ class StationMap:
             on_line,
             key=lambda stop: _distance(self.stations[stop], lat, lon),
         )
+
+    def has_passed(
+        self,
+        line: str,
+        current_stop: str | None,
+        next_stop: str | None,
+        station: str,
+    ) -> bool | None:
+        """Whether a train between two stops is already past a station.
+
+        Going from ``current_stop`` to ``next_stop`` gives the train's
+        direction along a line that has both stops and the station. The
+        train's own line is tried first; a train that runs through Center
+        City onto another line may be on a line that has only some of them.
+        Center City's stations are in the same order on every line, so any
+        line with all three will do.
+
+        Returns:
+            True when the train is past the station, False when it is still
+            on its way, and None when that can't be told, such as for a stop
+            missing from the map.
+        """
+        candidates = [
+            self._by_key.get(station_key(name or ''), [])
+            for name in (current_stop, next_stop, station)
+        ]
+        if not all(candidates):
+            return None
+        routes = sorted(self._routes.items(), key=lambda item: item[0] != line)
+        for _, route in routes:
+            position = {stop: index for index, stop in enumerate(route)}
+            indexes = [
+                next(
+                    (position[stop] for stop in stops if stop in position), None
+                )
+                for stops in candidates
+            ]
+            if None in indexes:
+                continue
+            current, following, here = indexes
+            if current == following:
+                continue
+            return (current - here) * (following - current) > 0
+        return None
 
 
 def _distance(station: dict, lat: float, lon: float) -> float:
@@ -173,19 +221,82 @@ def parse_trains(payload, stations: StationMap) -> list[Train]:
     return trains
 
 
+def parse_running(
+    payload, station: str, stations: StationMap | None = None
+) -> dict[str, RunningTrain]:
+    """Each train's delay, and whether it has reached ``station`` yet.
+
+    Args:
+        payload: The decoded TrainView response.
+        station: SEPTA's name for the board's station.
+        stations: The map, for telling where a train is relative to the
+            station from its stops. Without it, that is known only when
+            TrainView has the station as the train's current or next stop.
+
+    Raises:
+        SourceError: The response is not in the expected shape.
+    """
+    if not isinstance(payload, list):
+        raise SourceError(
+            f'Unexpected response from SEPTA: {str(payload)[:200]}'
+        )
+    key = station_key(station)
+    running = {}
+    for raw in payload:
+        if not isinstance(raw, dict):
+            raise SourceError(f'Unexpected train from SEPTA: {str(raw)[:200]}')
+        late = raw.get('late')
+        # TrainView's current stop is the one the train is at or last left.
+        current_stop = raw.get('currentstop') or ''
+        next_stop = raw.get('nextstop') or ''
+        if station_key(current_stop) == key:
+            reached = True
+        elif station_key(next_stop) == key:
+            reached = False
+        elif stations:
+            reached = stations.has_passed(
+                raw.get('line') or '', current_stop, next_stop, station
+            )
+        else:
+            reached = None
+        running[str(raw.get('trainno') or '')] = RunningTrain(
+            minutes_late=(
+                late
+                if isinstance(late, int) and 0 <= late < UNKNOWN_DELAY
+                else None
+            ),
+            reached_station=reached,
+        )
+    return running
+
+
+def _fetch(client: httpx2.Client):
+    try:
+        response = client.get(TRAINVIEW_URL, timeout=10)
+        response.raise_for_status()
+        return response.json()
+    except (httpx2.HTTPError, ValueError) as error:
+        raise SourceError(f'SEPTA request failed: {error}') from error
+
+
 def fetch_trains(client: httpx2.Client, stations: StationMap) -> list[Train]:
     """Fetch every running train and place it on the map.
 
     Raises:
         SourceError: SEPTA could not be reached or sent unusable data.
     """
-    try:
-        response = client.get(TRAINVIEW_URL, timeout=10)
-        response.raise_for_status()
-        payload = response.json()
-    except (httpx2.HTTPError, ValueError) as error:
-        raise SourceError(f'SEPTA request failed: {error}') from error
-    return parse_trains(payload, stations)
+    return parse_trains(_fetch(client), stations)
+
+
+def fetch_running(
+    client: httpx2.Client, station: str, stations: StationMap | None = None
+) -> dict[str, RunningTrain]:
+    """Fetch every running train's delay and whether it has reached station.
+
+    Raises:
+        SourceError: SEPTA could not be reached or sent unusable data.
+    """
+    return parse_running(_fetch(client), station, stations)
 
 
 class TrainMap:
