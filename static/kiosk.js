@@ -83,6 +83,17 @@ function formatClock(date, timeFormat) {
     }, POINTER_IDLE_SECONDS * 1000);
   });
 
+  // Each page exactly fills the screen, but turning a phone can leave it
+  // scrolled, pushing the top under the status bar and leaving a gap at the
+  // bottom. Put it back, on scroll and every second in case no event comes.
+  function unscroll() {
+    if (window.pageXOffset || window.pageYOffset) {
+      window.scrollTo(0, 0);
+    }
+  }
+  window.addEventListener("scroll", unscroll);
+  setInterval(unscroll, 1000);
+
   watchDisplay();
   // Old Safari slowly leaks memory on pages left open for days.
   setTimeout(function () {

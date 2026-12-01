@@ -113,6 +113,11 @@
         white-space: nowrap;
         overflow: hidden;
         position: relative;
+        /* Sticky, though nothing scrolls, so iOS 26 fills the status bar
+           with the bar's blue rather than blurring the title under it. */
+        position: -webkit-sticky;
+        position: sticky;
+        top: 0;
       }
       #title {
         overflow: hidden;
@@ -263,6 +268,23 @@
       .portrait .noticed #date {
         display: none;
       }
+      /*
+       * Measures the screen's safe area: the parts clear of a notch, rounded
+       * corners and the home indicator. layout() reads its padding and keeps
+       * the text inside. constant() is for iOS 11.0; browsers that know
+       * neither leave the padding at 0.
+       */
+      #safe {
+        position: fixed;
+        top: 0;
+        left: 0;
+        visibility: hidden;
+        pointer-events: none;
+        padding: constant(safe-area-inset-top) constant(safe-area-inset-right)
+          constant(safe-area-inset-bottom) constant(safe-area-inset-left);
+        padding: env(safe-area-inset-top) env(safe-area-inset-right)
+          env(safe-area-inset-bottom) env(safe-area-inset-left);
+      }
     </style>
   </head>
   <body>
@@ -279,6 +301,7 @@
         ></span>
       </footer>
     </div>
+    <div id="safe"></div>
     <script src="/static/kiosk.js"></script>
     <script>
       // Kept to older JavaScript so the page runs on old iPads.
@@ -325,6 +348,8 @@
       var portrait = false;
       // The last departures shown, so a switch of layout can redraw them.
       var shown = null;
+      // The screen size and safe area the layout was made for.
+      var laidOutFor = "";
 
       function el(tag, className, text) {
         var node = document.createElement(tag);
@@ -540,6 +565,22 @@
             : { month: "long", day: "numeric", year: "numeric" }
         );
         centerOnGrid(document.querySelector("footer"));
+        // Safari changes the safe area a moment after turning the screen,
+        // with no event, so check for that here too.
+        if (screenKey(safeInsets()) !== laidOutFor) {
+          layout();
+        }
+      }
+
+      function screenKey(inset) {
+        return [
+          window.innerWidth,
+          window.innerHeight,
+          inset.top,
+          inset.right,
+          inset.bottom,
+          inset.left,
+        ].join(",");
       }
 
       // Size the text so the header, every row and the footer fill the
@@ -550,23 +591,90 @@
       // The board uses whichever layout gives the bigger text: one line per
       // departure on wide screens, two on tall ones such as an upright
       // phone or iPad.
+      // The screen's safe area insets in CSS pixels, measured by #safe.
+      function safeInsets() {
+        var style = window.getComputedStyle(document.getElementById("safe"));
+        return {
+          top: parseFloat(style.paddingTop) || 0,
+          right: parseFloat(style.paddingRight) || 0,
+          bottom: parseFloat(style.paddingBottom) || 0,
+          left: parseFloat(style.paddingLeft) || 0,
+        };
+      }
+
+      // The board's margins for a given dot size, in CSS pixels, plus the
+      // whole dots left between them. The dot grid starts at the screen's
+      // top left corner. The rows get a margin of 3 dots at the sides and 4
+      // at the bottom, or more where a notch, a rounded corner or the home
+      // indicator needs it; the header bar reaches up under a top inset.
+      // The left and top margins are whole dots, and the screen's leftover
+      // fractions of a dot go in the right and bottom ones, so the text,
+      // right-aligned columns included, lands on the grid.
+      function margins(dot, inset, width, height) {
+        var left = Math.max(3, Math.ceil(inset.left / dot - 1e-6)) * dot;
+        var columns = Math.floor(
+          (width - left - Math.max(3 * dot, inset.right)) / dot + 1e-6
+        );
+        var top = Math.ceil(inset.top / dot - 1e-6) * dot;
+        var lines = Math.floor(
+          (height - top - Math.max(4 * dot, inset.bottom)) / dot + 1e-6
+        );
+        return {
+          left: left,
+          right: width - left - columns * dot,
+          top: top,
+          bottom: height - top - lines * dot,
+          columns: columns,
+          lines: lines,
+        };
+      }
+
+      // The biggest font size, in device pixels per dot, that fits text
+      // emWidth wide and emHeight tall (margins included) on the screen.
+      function fitDots(emWidth, emHeight, inset, width, height, ratio) {
+        // Without insets the margins are exactly the 0.3em sides and 0.4em
+        // bottom, so this is an upper bound; step down until it fits.
+        var devicePixels = Math.floor(
+          (Math.min(width / emWidth, height / emHeight) * ratio) / 10
+        );
+        for (; devicePixels > 1; devicePixels--) {
+          var m = margins(devicePixels / ratio, inset, width, height);
+          if (
+            m.columns >= Math.round((emWidth - 0.6) * 10) &&
+            m.lines >= Math.round((emHeight - 0.4) * 10)
+          ) {
+            break;
+          }
+        }
+        return Math.max(1, devicePixels);
+      }
+
       function layout() {
         var ratio = window.devicePixelRatio || 1;
         var width = window.innerWidth;
         var height = window.innerHeight;
-        var wide = Math.min(
-          height / (settings.rows * 1.3 + FIXED_LINES),
-          width / ROW_WIDTH
-        );
-        var tall = Math.min(
-          height / (settings.rows * PORTRAIT_ROW + FIXED_LINES),
-          width / PORTRAIT_WIDTH
+        var inset = safeInsets();
+        laidOutFor = screenKey(inset);
+        var wideHeight = settings.rows * 1.3 + FIXED_LINES;
+        var tallHeight = settings.rows * PORTRAIT_ROW + FIXED_LINES;
+        var wide = fitDots(ROW_WIDTH, wideHeight, inset, width, height, ratio);
+        var tall = fitDots(
+          PORTRAIT_WIDTH,
+          tallHeight,
+          inset,
+          width,
+          height,
+          ratio
         );
         var wasPortrait = portrait;
-        portrait = tall > wide;
+        // When both give the same text size, take the one with more room.
+        portrait =
+          tall > wide ||
+          (tall === wide &&
+            Math.min(height / tallHeight, width / PORTRAIT_WIDTH) >
+              Math.min(height / wideHeight, width / ROW_WIDTH));
         document.body.className = portrait ? "portrait" : "";
-        var devicePixels = Math.floor((Math.max(wide, tall) * ratio) / 10);
-        dot = Math.max(1, devicePixels) / ratio;
+        dot = Math.max(wide, tall) / ratio;
         var size = dot * 10;
 
         var root = document.documentElement;
@@ -574,30 +682,24 @@
         document.body.style.fontSize = size + "px";
         root.style.setProperty("--dot", dot + "px");
 
-        // The board fills the screen, and the dot grid starts at its top
-        // left corner. Give the rows a 3-dot margin on the left and a whole
-        // number of dots of width, and put the screen's leftover fraction of
-        // a dot in the right and bottom padding, so the right-aligned columns
-        // and the footer still land on the grid. The header runs edge to
-        // edge, over the side padding.
-        var side = 3 * dot;
-        var columns = Math.floor((width - 2 * side) / dot);
-        var right = width - side - columns * dot;
-        var gridHeight = Math.floor(height / dot) * dot;
-        var bottom = 4 * dot + (height - gridHeight);
+        var m = margins(dot, inset, width, height);
         document.getElementById("board").style.padding =
-          "0 " + right + "px " + bottom + "px " + side + "px";
+          "0 " + m.right + "px " + m.bottom + "px " + m.left + "px";
+        // The header runs edge to edge, over the side margins, and up to
+        // the top of the screen.
         var header = document.querySelector("header");
-        header.style.marginLeft = -side + "px";
-        header.style.marginRight = -right + "px";
-        rowsLeft = side;
-        rowsRight = side + columns * dot;
+        header.style.marginLeft = -m.left + "px";
+        header.style.marginRight = -m.right + "px";
+        header.style.paddingTop = m.top + "px";
+        document.getElementById("brand").style.top = m.top + "px";
+        rowsLeft = m.left;
+        rowsRight = m.left + m.columns * dot;
 
         // When width limits the text, spread the rows down the screen rather
         // than leaving the bottom empty. Row heights step by 0.2em so every
         // baseline stays on a dot, up to 2.5em so a short board doesn't
         // scatter its rows.
-        var spare = gridHeight / size - FIXED_LINES;
+        var spare = m.lines / 10 - (FIXED_LINES - 0.4);
         var steps = Math.floor((spare / settings.rows - 1.3) / 0.2 + 1e-6);
         var lineHeight = 1.3 + 0.2 * Math.max(0, Math.min(6, steps));
         root.style.setProperty("--row-height", lineHeight.toFixed(1));
