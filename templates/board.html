@@ -236,6 +236,23 @@
         -webkit-animation: blink 1.2s steps(1) infinite;
         animation: blink 1.2s steps(1) infinite;
       }
+      /* Slower than a track change, and gone entirely when off, as on the
+         station boards. */
+      .canceled {
+        color: var(--red);
+        -webkit-animation: flash 4.8s steps(1) infinite;
+        animation: flash 4.8s steps(1) infinite;
+      }
+      @-webkit-keyframes flash {
+        50% {
+          opacity: 0;
+        }
+      }
+      @keyframes flash {
+        50% {
+          opacity: 0;
+        }
+      }
       @-webkit-keyframes blink {
         50% {
           opacity: 0.15;
@@ -361,6 +378,9 @@
       }
 
       function statusClass(departure) {
+        if (departure.canceled) {
+          return "canceled";
+        }
         var late = departure.minutes_late;
         if (late === null || late === undefined) {
           return departure.status ? "alert" : "";

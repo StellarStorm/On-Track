@@ -27,6 +27,9 @@ ARRIVALS_URL = 'https://www3.septa.org/api/Arrivals/index.php'
 SEPTA_TIME_FORMAT = '%Y-%m-%d %H:%M:%S.%f'
 DIRECTIONS = {'northbound': 'Northbound', 'southbound': 'Southbound'}
 SERVICE_CODES = {'LOCAL': 'LOC', 'EXPRESS': 'EXP', 'LIMITED': 'LTD'}
+# SEPTA marks a canceled train in its service type, not its status, which
+# keeps reading 'On Time'. The train's real service type is then unknown.
+CANCELED_STATUS = 'CANCELED'
 # SEPTA reports 999 minutes late when it has no position for the train yet.
 UNKNOWN_DELAY = 999
 # SEPTA's times are local to Philadelphia, without a time zone.
@@ -57,6 +60,7 @@ class Departure:
     status: str
     track: str
     track_changed: bool
+    canceled: bool = False
 
 
 @dataclass
@@ -121,7 +125,10 @@ def parse_departure(raw: dict) -> Departure:
     """Turn one train from the API into a Departure."""
     minutes_late, status = parse_status(raw.get('status'))
     track, track_changed = track_label(raw)
-    service = (raw.get('service_type') or '').upper()
+    service = (raw.get('service_type') or '').strip().upper()
+    canceled = service.startswith('CANCEL')
+    if canceled:
+        minutes_late, status, service = None, CANCELED_STATUS, ''
     departs = raw.get('depart_time') or raw['sched_time']
     return Departure(
         train_id=raw.get('train_id') or '',
@@ -134,6 +141,7 @@ def parse_departure(raw: dict) -> Departure:
         status=status,
         track=track,
         track_changed=track_changed,
+        canceled=canceled,
     )
 
 

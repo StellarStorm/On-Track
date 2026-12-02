@@ -11,6 +11,7 @@ from src.septa import (
     RunningTrain,
     SourceError,
     parse_arrivals,
+    parse_departure,
     parse_status,
     track_label,
 )
@@ -83,6 +84,31 @@ def test_parse_arrivals_sorts_both_directions(payload):
     assert first.service == 'LOC'
     assert first.status == '1 LATE'
     assert first.track == '3A'
+
+
+def first_train(payload: dict) -> dict:
+    (trains,) = next(iter(payload.values()))[0].values()
+    return dict(trains[0])
+
+
+def test_parse_departure_shows_a_canceled_train_as_canceled(payload):
+    # As SEPTA sends it: in the service type, padded, while the status
+    # still reads On Time.
+    raw = first_train(payload) | {
+        'service_type': 'CANCELED ',
+        'status': 'On Time',
+    }
+    departure = parse_departure(raw)
+    assert departure.canceled
+    assert departure.status == 'CANCELED'
+    assert departure.minutes_late is None
+    assert departure.service == ''
+
+
+def test_parse_departure_is_not_canceled_normally(payload):
+    departure = parse_departure(first_train(payload))
+    assert not departure.canceled
+    assert departure.service == 'LOC'
 
 
 def test_parse_arrivals_filters_direction(payload):

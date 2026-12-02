@@ -48,6 +48,7 @@ def departure_row(departure: Departure) -> dict:
         'service': departure.service,
         'status': departure.status,
         'minutes_late': departure.minutes_late,
+        'canceled': departure.canceled,
         'track': departure.track,
         'track_changed': departure.track_changed,
         'line': departure.line,
