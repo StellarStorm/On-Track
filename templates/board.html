@@ -231,6 +231,11 @@
       .alert {
         color: var(--red);
       }
+      /*
+       * Both flash with color rather than opacity: old iOS Safari draws text
+       * with animated opacity on its own layer, where the dots come out
+       * softer than the rest of the board.
+       */
       .changed {
         color: var(--yellow);
         -webkit-animation: blink 1.2s steps(1) infinite;
@@ -243,24 +248,29 @@
         -webkit-animation: flash 4.8s steps(1) infinite;
         animation: flash 4.8s steps(1) infinite;
       }
-      @-webkit-keyframes flash {
-        50% {
-          opacity: 0;
-        }
-      }
-      @keyframes flash {
-        50% {
-          opacity: 0;
-        }
-      }
+      /* Dims to a ghost of --yellow. */
       @-webkit-keyframes blink {
         50% {
-          opacity: 0.15;
+          color: rgba(236, 255, 58, 0.15);
+          text-shadow: none;
         }
       }
       @keyframes blink {
         50% {
-          opacity: 0.15;
+          color: rgba(236, 255, 58, 0.15);
+          text-shadow: none;
+        }
+      }
+      @-webkit-keyframes flash {
+        50% {
+          color: transparent;
+          text-shadow: none;
+        }
+      }
+      @keyframes flash {
+        50% {
+          color: transparent;
+          text-shadow: none;
         }
       }
       .message {
